@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""
+Cursor OAuth dynamic provider for maki.
+Install:
+  mkdir -p ~/.config/maki/providers
+  cp ./src/cursor ~/.config/maki/providers/cursor
+  cp -R ./src/cursor_proxy ~/.config/maki/providers/cursor_proxy
+  chmod +x ~/.config/maki/providers/cursor
+Usage:
+  maki auth login cursor
+  maki -m cursor/composer-2
+Requires Python 3.8+ and Node.js 18+.
+Stores tokens at ~/.config/maki/auth/cursor.json.
+"""
+
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import secrets
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import webbrowser
+
+CURSOR_LOGIN_URL = "https://cursor.com/loginDeepControl"
+CURSOR_POLL_URL = "https://api2.cursor.sh/auth/poll"
+CURSOR_REFRESH_URL = "https://api2.cursor.sh/auth/exchange_user_api_key"
+
+POLL_MAX_ATTEMPTS = 150
+POLL_BASE_DELAY = 1.0
+POLL_MAX_DELAY = 10.0
+POLL_BACKOFF_MULTIPLIER = 1.2
+REFRESH_BUFFER_SECS = 60
+PROXY_START_TIMEOUT_SECS = 10
+
+HOME = Path.home()
+TOKEN_FILE = HOME / ".config" / "maki" / "auth" / "cursor.json"
+PROXY_STATE_FILE = HOME / ".config" / "maki" / "auth" / "cursor-proxy.json"
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROXY_DIR = SCRIPT_DIR / "cursor_proxy"
+SERVER_SCRIPT = PROXY_DIR / "server.mjs"
+MODELS_FILE = PROXY_DIR / "cursor-models-raw.json"
+
+
+def load_tokens():
+    try:
+        with TOKEN_FILE.open() as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+
+def save_tokens(tokens):
+    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = TOKEN_FILE.with_suffix(".json.tmp")
+    with tmp.open("w") as f:
+        json.dump(tokens, f, indent=2)
+        f.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, TOKEN_FILE)
+
+
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def token_expires_soon(tokens):
+    return now_ms() + REFRESH_BUFFER_SECS * 1000 >= tokens["expires"]
+
+
+def b64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def token_expiry(token):
+    try:
+        parts = token.split(".")
+        if len(parts) != 3 or not parts[1]:
+            return now_ms() + 3600 * 1000
+        payload = parts[1] + "=" * (-len(parts[1]) % 4)
+        decoded = json.loads(base64.urlsafe_b64decode(payload.encode()))
+        exp = decoded.get("exp")
+        if isinstance(exp, (int, float)):
+            return int(exp * 1000) - 5 * 60 * 1000
+    except Exception:
+        pass
+    return now_ms() + 3600 * 1000
+
+
+def get_json(url):
+    req = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read())
+
+
+def post_json(url, data, headers=None):
+    body = json.dumps(data).encode()
+    req_headers = {"Content-Type": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read())
+
+
+def refresh_tokens(tokens):
+    resp = post_json(
+        CURSOR_REFRESH_URL,
+        {},
+        {"Authorization": f"Bearer {tokens['refresh']}"},
+    )
+    refreshed = {
+        "access": resp["accessToken"],
+        "refresh": resp.get("refreshToken") or tokens["refresh"],
+        "expires": token_expiry(resp["accessToken"]),
+    }
+    save_tokens(refreshed)
+    return refreshed
+
+
+def current_tokens():
+    tokens = load_tokens()
+    if not tokens:
+        print("not authenticated, run: maki auth login cursor", file=sys.stderr)
+        sys.exit(1)
+    if token_expires_soon(tokens):
+        try:
+            tokens = refresh_tokens(tokens)
+        except Exception as e:
+            print(f"token refresh failed: {e}", file=sys.stderr)
+            sys.exit(1)
+    return tokens
+
+
+def generate_auth_params():
+    verifier = b64url(secrets.token_bytes(96))
+    challenge = b64url(hashlib.sha256(verifier.encode()).digest())
+    auth_uuid = str(uuid.uuid4())
+    query = urllib.parse.urlencode(
+        {
+            "challenge": challenge,
+            "uuid": auth_uuid,
+            "mode": "login",
+            "redirectTarget": "cli",
+        }
+    )
+    return verifier, auth_uuid, f"{CURSOR_LOGIN_URL}?{query}"
+
+
+def poll_cursor_auth(auth_uuid, verifier):
+    delay = POLL_BASE_DELAY
+    consecutive_errors = 0
+
+    for _ in range(POLL_MAX_ATTEMPTS):
+        time.sleep(delay)
+        query = urllib.parse.urlencode({"uuid": auth_uuid, "verifier": verifier})
+        try:
+            resp = get_json(f"{CURSOR_POLL_URL}?{query}")
+            return {
+                "access": resp["accessToken"],
+                "refresh": resp["refreshToken"],
+                "expires": token_expiry(resp["accessToken"]),
+            }
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                consecutive_errors = 0
+                delay = min(delay * POLL_BACKOFF_MULTIPLIER, POLL_MAX_DELAY)
+                continue
+            consecutive_errors += 1
+        except Exception:
+            consecutive_errors += 1
+
+        if consecutive_errors >= 3:
+            raise RuntimeError("too many consecutive errors during Cursor auth polling")
+
+    raise TimeoutError("Cursor authentication polling timeout")
+
+
+def load_proxy_state():
+    try:
+        with PROXY_STATE_FILE.open() as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+
+def save_proxy_state(state):
+    PROXY_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PROXY_STATE_FILE.with_suffix(".json.tmp")
+    with tmp.open("w") as f:
+        json.dump(state, f)
+        f.write("\n")
+    os.replace(tmp, PROXY_STATE_FILE)
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def proxy_healthy(port):
+    try:
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{port}/v1/models", timeout=1
+        ) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def ensure_proxy():
+    if not SERVER_SCRIPT.exists():
+        print(f"missing Cursor proxy runtime: {SERVER_SCRIPT}", file=sys.stderr)
+        sys.exit(1)
+
+    state = load_proxy_state()
+    if state:
+        pid = state.get("pid")
+        port = state.get("port")
+        if (
+            isinstance(pid, int)
+            and isinstance(port, int)
+            and pid_alive(pid)
+            and proxy_healthy(port)
+        ):
+            return port
+
+    env = os.environ.copy()
+    env["MAKI_CURSOR_TOKEN_FILE"] = str(TOKEN_FILE)
+    proc = subprocess.Popen(
+        ["node", str(SERVER_SCRIPT)],
+        cwd=str(PROXY_DIR),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    )
+
+    deadline = time.time() + PROXY_START_TIMEOUT_SECS
+    line = ""
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            print("Cursor proxy failed to start", file=sys.stderr)
+            sys.exit(1)
+        if proc.stdout:
+            ready, _, _ = select.select([proc.stdout], [], [], 0.1)
+            if ready:
+                line = proc.stdout.readline()
+                if line:
+                    break
+        time.sleep(0.05)
+
+    if not line:
+        proc.terminate()
+        print("Cursor proxy startup timed out", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        payload = json.loads(line)
+        port = int(payload["port"])
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+        proc.terminate()
+        print(
+            f"Cursor proxy returned invalid startup data: {line.strip()}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if proc.stdout:
+        proc.stdout.close()
+    save_proxy_state({"pid": proc.pid, "port": port})
+    return port
+
+
+def model_tier(model_id):
+    lower = model_id.lower()
+    if any(s in lower for s in ("haiku", "flash", "-mini", "mini-", "-nano", "nano-")):
+        return "weak"
+    if any(
+        s in lower
+        for s in ("opus", "gpt-5", "gpt-4", "max", "xhigh", "high", "composer-2")
+    ):
+        return "strong"
+    return "medium"
+
+
+def cmd_info():
+    print(
+        json.dumps(
+            {
+                "display_name": "Cursor",
+                "base": "openai",
+                "has_auth": True,
+            }
+        )
+    )
+
+
+def cmd_models():
+    with MODELS_FILE.open() as f:
+        raw = json.load(f)
+    models = []
+    for model in raw:
+        model_id = model.get("id")
+        if not model_id:
+            continue
+        models.append(
+            {
+                "id": model_id,
+                "tier": model_tier(model_id),
+                "context_window": int(model.get("contextWindow") or 200000),
+                "max_output_tokens": int(model.get("maxTokens") or 64000),
+            }
+        )
+    print(json.dumps(models))
+
+
+def cmd_resolve():
+    current_tokens()
+    port = ensure_proxy()
+    print(
+        json.dumps(
+            {
+                "base_url": f"http://127.0.0.1:{port}/v1",
+                "headers": {
+                    "authorization": "Bearer cursor-proxy",
+                },
+            }
+        )
+    )
+
+
+def cmd_refresh():
+    tokens = load_tokens()
+    if not tokens:
+        print("no tokens to refresh", file=sys.stderr)
+        sys.exit(1)
+    try:
+        refresh_tokens(tokens)
+    except Exception as e:
+        print(f"token refresh failed: {e}", file=sys.stderr)
+        sys.exit(1)
+    cmd_resolve()
+
+
+def cmd_login():
+    verifier, auth_uuid, login_url = generate_auth_params()
+
+    print(f"Open this URL in your browser:\n\n  {login_url}\n")
+    try:
+        webbrowser.open(login_url)
+    except Exception:
+        pass
+    print("Waiting for authorization...")
+
+    try:
+        tokens = poll_cursor_auth(auth_uuid, verifier)
+    except Exception as e:
+        print(f"Cursor authorization failed: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    save_tokens(tokens)
+    print("Authenticated successfully.")
+
+
+def cmd_logout():
+    try:
+        os.remove(TOKEN_FILE)
+        print("Logged out of Cursor.")
+    except FileNotFoundError:
+        print("Not currently logged in to Cursor.")
+
+
+def main():
+    if len(sys.argv) < 2:
+        print(
+            f"usage: {sys.argv[0]} <info|models|resolve|refresh|login|logout>",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    commands = {
+        "info": cmd_info,
+        "models": cmd_models,
+        "resolve": cmd_resolve,
+        "refresh": cmd_refresh,
+        "login": cmd_login,
+        "logout": cmd_logout,
+    }
+
+    fn = commands.get(sys.argv[1])
+    if not fn:
+        print(f"unknown command: {sys.argv[1]}", file=sys.stderr)
+        sys.exit(1)
+    fn()
+
+
+if __name__ == "__main__":
+    main()
